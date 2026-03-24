@@ -8,9 +8,17 @@ import numpy as np # type: ignore
 import math
 from collections import deque
 import time
-import subprocess
 import pygame # type: ignore
 from typing import Optional, Any
+
+pyautogui.PAUSE = 0
+
+# --- Global State for Keyboard ---
+last_kb_toggle = 0
+
+# --- Global State for Smooth Cursor ---
+smoothening = 5
+plocX, plocY = 0, 0
 
 # --- App State Management ---
 class AntigravityApp:
@@ -30,8 +38,6 @@ class AntigravityApp:
         self.last_hand_time = time.time()
         self.anime_mode = False
         self.fist_timer = 0.0
-        self.osk_timer = 0.0
-        self.is_osk_open = False
         
         # Scrolling state
         self.prev_scroll_y: Optional[int] = None
@@ -42,6 +48,7 @@ class AntigravityApp:
         self.swipe_cooldown = 1.5
         self.prev_palm_x: Optional[int] = None
         self.swipe_msg_time = 0.0
+        self.kb_msg_time = 0.0
         
         # Volume state
         self.prev_vol_y: Optional[int] = None
@@ -51,7 +58,6 @@ class AntigravityApp:
         self.fist_hold_start = 0.0
         
         # History
-        self.pos_history = deque(maxlen=20)
         self.trail_history = deque(maxlen=15)
         
         # Audio (Safe sound references)
@@ -172,6 +178,10 @@ class AntigravityApp:
         )
         detector = vision.HandLandmarker.create_from_options(options)
         cap = cv2.VideoCapture(0)
+        cap.set(cv2.CAP_PROP_FRAME_WIDTH, 640)
+        cap.set(cv2.CAP_PROP_FRAME_HEIGHT, 480)
+        cap.set(cv2.CAP_PROP_FPS, 60)
+        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
         start_t = time.time()
 
         while cap.isOpened():
@@ -231,13 +241,21 @@ class AntigravityApp:
                     if len(res.hand_landmarks) >= 2:
                         self.draw_anime_vfx(frame, lm, res.hand_landmarks[1])
                 else:
-                    # OSK
-                    is_p = all(lm[i].y < lm[i-2].y for i in [4, 8, 12, 16, 20])
-                    if is_p:
-                        if self.osk_timer == 0: self.osk_timer = time.time()
-                        elif time.time() - self.osk_timer >= 2.0 and not self.is_osk_open:
-                            subprocess.Popen("osk", shell=True); self.is_osk_open = True
-                    else: self.osk_timer = 0
+                    # Virtual Keyboard Toggle (Closed Fist: 8, 12, 16, 20 folded)
+                    global last_kb_toggle
+                    is_kb_fist = all(lm[i].y > lm[i-2].y for i in [8, 12, 16, 20])
+                    
+                    if is_kb_fist:
+                        if time.time() - last_kb_toggle > 2.0:
+                            pyautogui.hotkey('win', 'ctrl', 'o')
+                            print('Keyboard toggled via hotkey!')
+                            
+                            last_kb_toggle = time.time()
+                            self.kb_msg_time = time.time() + 2.0  # Show message for 2 seconds
+
+                    if time.time() < self.kb_msg_time:
+                        cv2.putText(frame, "KEYBOARD TOGGLED", (w//2-150, h//2 - 100), 
+                                    cv2.FONT_HERSHEY_SIMPLEX, 1.2, (0, 255, 255), 3)
 
                     self.trail_history.append((ix, iy))
 
@@ -307,16 +325,17 @@ class AntigravityApp:
                     
                     self.prev_vol_y = None
 
-                    # Mouse
+                    # Mouse coordinates interpolation
                     sx = np.interp(ix, (self.margin, w - self.margin), (0, self.screen_w))
                     sy = np.interp(iy, (self.margin, h - self.margin), (0, self.screen_h))
-                    self.pos_history.append((sx, sy))
+
+                    # Mouse smoothing with EMA
+                    global plocX, plocY
+                    clocX = plocX + (sx - plocX) / smoothening
+                    clocY = plocY + (sy - plocY) / smoothening
                     
-                    hist = list(self.pos_history)
-                    if hist:
-                        ax = sum(p[0] for p in hist) / len(hist)
-                        ay = sum(p[1] for p in hist) / len(hist)
-                        pyautogui.moveTo(int(ax), int(ay))
+                    pyautogui.moveTo(int(clocX), int(clocY))
+                    plocX, plocY = clocX, clocY
                     
                     self.trail_history.append((ix, iy))
 
