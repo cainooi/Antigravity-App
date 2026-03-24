@@ -1,0 +1,608 @@
+
+import cv2 # type: ignore
+import mediapipe as mp # type: ignore
+from mediapipe.tasks import python # type: ignore
+from mediapipe.tasks.python import vision # type: ignore
+import pyautogui # type: ignore
+import numpy as np # type: ignore
+import math
+from collections import deque
+import time
+import subprocess
+import pygame # type: ignore
+import tkinter as tk
+
+# Global state for mouse dragging
+dragging = False
+
+def show_settings_menu():
+    config = {'click_threshold': 40, 'base_smoothing': 5
+}
+    
+    root = tk.Tk()
+    root.title("Antigravity Settings")
+    root.geometry("320x250")
+    
+    tk.Label(root, text="Settings", font=("Arial",
+14,
+"bold")).pack(pady=10)
+    
+    # Pinch-to-Click slider
+    tk.Label(root, text="Pinch-to-Click Threshold").pack()
+    click_scale = tk.Scale(root, from_=10, to=100, orient="horizontal")
+    click_scale.set(40)
+    click_scale.pack(fill="x", padx=20)
+    
+    # Base Mouse Smoothing slider
+    tk.Label(root, text="Base Mouse Smoothing").pack()
+    smooth_scale = tk.Scale(root, from_=1, to=10, orient="horizontal")
+    smooth_scale.set(5)
+    smooth_scale.pack(fill="x", padx=20)
+    
+    def on_start():
+        config['click_threshold'
+] = int(click_scale.get())
+        config['base_smoothing'
+] = int(smooth_scale.get())
+        root.destroy()
+        
+    tk.Button(root, text="Start Antigravity App", command=on_start, bg="blue", fg="white", font=("Arial",
+12,
+"bold")).pack(pady=20)
+    
+    root.mainloop()
+    return config['click_threshold'
+], config['base_smoothing'
+]
+
+def init_audio():
+    try:
+        pygame.mixer.pre_init(44100,
+-16,
+2,
+512)
+        pygame.mixer.init()
+        
+        # Generate short click sound (1000 Hz,
+0.05s)
+        sample_rate = 44100
+        duration_click = 0.05
+        n_samples_click = int(round(duration_click * sample_rate))
+        buf_click = np.zeros((n_samples_click,
+2), dtype=np.int16)
+        max_sample = 2**15 - 1
+        for s in range(n_samples_click):
+            t = float(s) / sample_rate
+            val = int(max_sample * math.sin(2 * math.pi * 1000 * t) * math.exp(-t * 50))
+            buf_click[s
+][
+    0
+] = val
+            buf_click[s
+][
+    1
+] = val
+        click_sound = pygame.sndarray.make_sound(buf_click)
+        
+        # Generate deep humming sound for Anime Mode (60 Hz + 120 Hz,
+1.0s loop)
+        duration_hum = 1.0
+        n_samples_hum = int(round(duration_hum * sample_rate))
+        buf_hum = np.zeros((n_samples_hum,
+2), dtype=np.int16)
+        max_sample_hum = int(max_sample * 0.3)
+        for s in range(n_samples_hum):
+            t = float(s) / sample_rate
+            val = int(max_sample_hum * (math.sin(2 * math.pi * 60 * t) + 0.5 * math.sin(2 * math.pi * 120 * t)))
+            buf_hum[s
+][
+    0
+] = val
+            buf_hum[s
+][
+    1
+] = val
+        hum_sound = pygame.sndarray.make_sound(buf_hum)
+        
+        return click_sound, hum_sound
+    except Exception as e:
+        print(f"Audio init failed: {e}")
+        return None, None
+
+def is_fist(hand_landmarks): """
+    Checks if all fingers are curled inwards.
+    """
+    tips = [
+    8,
+    12,
+    16,
+    20
+]
+    pips = [
+    6,
+    10,
+    14,
+    18
+]
+    
+    for tip, pip in zip(tips, pips):
+        if hand_landmarks[tip
+].y < hand_landmarks[pip
+].y:
+            return False
+            
+    # simple thumb distance to wrist check
+    dist_thumb = math.hypot(hand_landmarks[
+    4
+].x - hand_landmarks[
+    0
+].x, hand_landmarks[
+    4
+].y - hand_landmarks[
+    0
+].y)
+    dist_index_mcp = math.hypot(hand_landmarks[
+    5
+].x - hand_landmarks[
+    0
+].x, hand_landmarks[
+    5
+].y - hand_landmarks[
+    0
+].y)
+    if dist_thumb > dist_index_mcp * 1.5:
+        return False
+        
+    return True
+
+def is_open_palm(hand_landmarks): """
+    Checks if all five fingers are fully extended.
+    """
+    tips = [
+    4,
+    8,
+    12,
+    16,
+    20
+]
+    lower_joints = [
+    2,
+    6,
+    10,
+    14,
+    18
+]
+    
+    for tip, joint in zip(tips, lower_joints):
+        # In image coordinates, y goes down, so 'higher' means <
+        if hand_landmarks[tip
+].y >= hand_landmarks[joint
+].y:
+            return False
+    return True
+
+def draw_landmarks(image, hand_landmarks):
+    # Connections for the hand landmarks (mp.solutions.hands.HAND_CONNECTIONS)
+    connections = [
+        (0,
+    1), (1,
+    2), (2,
+    3), (3,
+    4),        # thumb
+        (0,
+    5), (5,
+    6), (6,
+    7), (7,
+    8),        # index
+        (5,
+    9), (9,
+    10), (10,
+    11), (11,
+    12),   # middle
+        (9,
+    13), (13,
+    14), (14,
+    15), (15,
+    16), # ring
+        (13,
+    17), (0,
+    17), (17,
+    18), (18,
+    19), (19,
+    20) # pinky
+]
+    h, w, c = image.shape
+    
+    # Draw connections
+    for connection in connections:
+        start_idx, end_idx = connection
+        if start_idx < len(hand_landmarks) and end_idx < len(hand_landmarks):
+            start_point = (int(hand_landmarks[start_idx
+].x * w), int(hand_landmarks[start_idx
+].y * h))
+            end_point = (int(hand_landmarks[end_idx
+].x * w), int(hand_landmarks[end_idx
+].y * h))
+            cv2.line(image, start_point, end_point, (0,
+255,
+0),
+2)
+            
+    # Draw points
+    for landmark in hand_landmarks:
+        cx, cy = int(landmark.x * w), int(landmark.y * h)
+        cv2.circle(image, (cx, cy),
+5, (255,
+0,
+0), cv2.FILLED)
+
+def process_keyboard_gesture(hand_landmarks, open_palm_start_time, keyboard_open): """
+    Detects if the palm is open for 2 continuous seconds and opens the virtual keyboard.
+    Returns updated (open_palm_start_time, keyboard_open).
+    """
+    if is_open_palm(hand_landmarks):
+        if open_palm_start_time == 0.0:
+            open_palm_start_time = time.time()
+        elif time.time() - open_palm_start_time >= 2.0:
+            if not keyboard_open:
+                print("Open palm detected for 2 seconds. Launching OSK...")
+                try:
+                    subprocess.Popen("osk", shell=True)
+                except Exception as e:
+                    print(f"Error launching OSK: {e}")
+                keyboard_open = True
+    else:
+        open_palm_start_time = 0.0
+    return open_palm_start_time, keyboard_open
+
+def process_mouse_control(frame, hand_landmarks, prev_x_queue, prev_y_queue, screen_width, screen_height, frame_margin, click_threshold, base_smoothing, click_sound): """
+    Maps finger positions to screen coordinates and performs clicks.
+    Incorporates dynamic smoothing and new gesture rules (Drag & Right Click).
+    """
+    global dragging
+    h, w, c = frame.shape
+    
+    # Extract relevant landmarks
+    thumb_tip = hand_landmarks[
+    4
+]
+    index_tip = hand_landmarks[
+    8
+]
+    middle_tip = hand_landmarks[
+    12
+]
+    ring_tip = hand_landmarks[
+    16
+]
+    ring_pip = hand_landmarks[
+    14
+]
+    pinky_tip = hand_landmarks[
+    20
+]
+    pinky_pip = hand_landmarks[
+    18
+]
+
+    # Coordinates in pixels for distance calculations
+    x_px = int(index_tip.x * w)
+    y_px = int(index_tip.y * h)
+    thumb_x_px = int(thumb_tip.x * w)
+    thumb_y_px = int(thumb_tip.y * h)
+    middle_x_px = int(middle_tip.x * w)
+    middle_y_px = int(middle_tip.y * h)
+
+    # Safety Check: Ring and Pinky must be fully extended (open)
+    # Note: In screen coordinates, y-value is smaller towards the top
+    ring_open = ring_tip.y < ring_pip.y
+    pinky_open = pinky_tip.y < pinky_pip.y
+    safety_check = ring_open and pinky_open
+
+    # Map tracking point (index finger) to screen
+    target_x = np.interp(x_px, (frame_margin, w - frame_margin), (0, screen_width))
+    target_y = np.interp(y_px, (frame_margin, h - frame_margin), (0, screen_height))
+
+    # Dynamic smoothing calculation
+    if len(prev_x_queue) > 0:
+        movement_dist = math.hypot(target_x - prev_x_queue[
+    -1
+], target_y - prev_y_queue[
+    -1
+])
+    else:
+        movement_dist = 0
+
+    prev_x_queue.append(target_x)
+    prev_y_queue.append(target_y)
+
+    actual_smoothing = int(base_smoothing)
+    if movement_dist > 50: 
+        actual_smoothing = int(max(1, base_smoothing - 3))
+    elif movement_dist < 10:
+        actual_smoothing = int(min(len(prev_x_queue), base_smoothing + 4))
+
+    L_x = [float(v) for v in prev_x_queue
+]
+    L_y = [float(v) for v in prev_y_queue
+]
+    start_idx = max(0, len(L_x) - actual_smoothing)
+    
+    q_x = [L_x[i
+    ] for i in range(start_idx, len(L_x))
+]
+    q_y = [L_y[i
+    ] for i in range(start_idx, len(L_y))
+]
+    
+    smooth_x = int(np.mean(q_x)) if q_x else int(target_x)
+    smooth_y = int(np.mean(q_y)) if q_y else int(target_y)
+
+    try:
+        pyautogui.moveTo(smooth_x, smooth_y)
+    except pyautogui.FailSafeException:
+        pass
+
+    # Gesture Logic
+    dist_thumb_index = math.hypot(x_px - thumb_x_px, y_px - thumb_y_px)
+    dist_thumb_middle = math.hypot(middle_x_px - thumb_x_px, middle_y_px - thumb_y_px)
+
+    if safety_check:
+        # Gesture 1: Left Click & Drag (Three-Finger Pinch)
+        if dist_thumb_index < 40 and dist_thumb_middle < 40:
+            cv2.circle(frame, (x_px, y_px),
+15, (0,
+255,
+0), cv2.FILLED) # Green circle
+            if not dragging:
+                print("MouseDown (Left Click & Drag)")
+                pyautogui.mouseDown(button='left')
+                dragging = True
+                if click_sound:
+                    click_sound.play()
+        
+        # Release Drag Logic
+        elif dragging:
+            print("MouseUp (Release Drag)")
+            pyautogui.mouseUp(button='left')
+            dragging = False
+
+        # Gesture 2: Right Click (Two-Finger Pinch, Middle Extended)
+        elif dist_thumb_index < 40 and dist_thumb_middle > 50:
+            cv2.circle(frame, (x_px, y_px),
+15, (255,
+0,
+0), cv2.FILLED) # Blue circle
+            print("Right Click")
+            pyautogui.rightClick()
+            if click_sound:
+                click_sound.play()
+            time.sleep(0.3) # Cooldown
+            
+    # If safety check fails or no pinch, ensure we release dragging if it was active
+    elif dragging:
+        print("MouseUp (Safety Check triggered release)")
+        pyautogui.mouseUp(button='left')
+        dragging = False
+
+def draw_anime_vfx(frame, hand1, hand2): """
+    Draws a glowing energy orb exactly at the midpoint between two tracked hands.
+    """
+    h, w, c = frame.shape
+    p1 = hand1[
+    9
+]
+    p2 = hand2[
+    9
+]
+    
+    x1, y1 = int(p1.x * w), int(p1.y * h)
+    x2, y2 = int(p2.x * w), int(p2.y * h)
+    
+    mid_x = (x1 + x2) // 2
+    mid_y = (y1 + y2) // 2
+    
+    dist = math.hypot(x2 - x1, y2 - y1)
+    radius = int(dist / 2)
+    
+    if radius > 0:
+        overlay = frame.copy()
+        # Glowing blue energy orb (BGR: 255,
+150,
+0)
+        cv2.circle(overlay, (mid_x, mid_y), radius, (255,
+150,
+0), cv2.FILLED)
+        cv2.addWeighted(overlay,
+0.4, frame,
+0.6,
+0, frame)
+        
+        # Core of the orb
+        cv2.circle(frame, (mid_x, mid_y), max(int(radius*0.3),
+2), (255,
+255,
+255), cv2.FILLED)
+
+
+def main():
+    # Show Settings GUI and get config
+    click_threshold, base_smoothing = show_settings_menu()
+    
+    # Initialize synthesized audio
+    click_sound, hum_sound = init_audio()
+
+    # Set up the HandLandmarker model using the newly modernized Tasks API
+    base_options = python.BaseOptions(model_asset_path='hand_landmarker.task')
+    options = vision.HandLandmarkerOptions(
+        base_options=base_options,
+        running_mode=vision.RunningMode.VIDEO,
+        num_hands=2,
+        min_hand_detection_confidence=0.7,
+        min_hand_presence_confidence=0.7,
+        min_tracking_confidence=0.7
+    )
+    detector = vision.HandLandmarker.create_from_options(options)
+
+    # Open the default webcam
+    cap = cv2.VideoCapture(0)
+
+    if not cap.isOpened():
+        print("Error: Could not open the webcam.")
+        return
+
+    # Get the primary screen resolution for mouse mapping
+    screen_width, screen_height = pyautogui.size()
+
+    # Smoothing configuration (increased buffer size for dynamic window)
+    smoothing_frames = 20
+    prev_x_queue = deque(maxlen=smoothing_frames)
+    prev_y_queue = deque(maxlen=smoothing_frames)
+
+    # Bounding Box Margin Configuration
+    frame_margin = 100  # pixels
+
+    # Disable fail-safe to prevent the script from crashing if the mouse goes to the exact corner
+    pyautogui.FAILSAFE = False
+
+    print("Webcam opened successfully. Press 'q' in the video window to quit.")
+
+    # Initialize start time to calculate reliable frame timestamps
+    start_time = time.time()
+
+    # Keyboard launch state
+    keyboard_open = False
+    open_palm_start_time = 0.0
+
+    # Anime mode state
+    anime_mode = False
+    fist_start_time = 0.0
+
+    # FailSafe mechanism drop count
+    consecutive_failures = 0
+
+    try:
+        while True:
+            success, frame = cap.read()
+            if not success or frame is None:
+                consecutive_failures += 1
+                print(f"Warning: Webcam dropped or failed to grab frame. ({consecutive_failures}/10)")
+                if consecutive_failures > 10:
+                    print("Error: Webcam disconnected completely! Executing basic FailSafe exit...")
+                    break
+                time.sleep(0.5)
+                continue
+            
+            # Reset failure count if frame grabbed successfully
+            consecutive_failures = 0
+
+            # Flip the frame horizontally for a natural, selfie-view interaction
+            frame = cv2.flip(frame,
+1)
+
+            # Convert the BGR image from OpenCV to RGB for MediaPipe
+            rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
+
+            # Convert to MediaPipe Image object format
+            mp_image = mp.Image(image_format=mp.ImageFormat.SRGB, data=rgb_frame)
+
+            # Calculate monotonic timestamp in ms required for detect_for_video()
+            timestamp_ms = int((time.time() - float(start_time)) * 1000)
+
+            # Process the frame to detect hand landmarks
+            results = detector.detect_for_video(mp_image, timestamp_ms)
+            
+            # Dimensions for bounding box and mapping
+            h, w, c = frame.shape
+            
+            # Draw the bounding box for the active tracking area
+            cv2.rectangle(frame, (frame_margin, frame_margin), (w - frame_margin, h - frame_margin), (255,
+0,
+255),
+2)
+
+            if anime_mode:
+                cv2.putText(frame,
+"ANIME MODE ACTIVE", (50,
+50), cv2.FONT_HERSHEY_SIMPLEX,
+1, (0,
+0,
+255),
+2, cv2.LINE_AA)
+
+            # Check if any hands were detected
+            if results.hand_landmarks:
+                # We process only the first detected hand for basic controls/gestures
+                hand_landmarks = results.hand_landmarks[
+    0
+]
+                
+                # Draw the hand landmarks and connections
+                draw_landmarks(frame, hand_landmarks)
+
+                # Listen for anime mode toggle (Fist gesture)
+                if is_fist(hand_landmarks):
+                    if fist_start_time == 0.0:
+                        fist_start_time = time.time()
+                    elif time.time() - float(fist_start_time) >= 2.0:
+                        anime_mode = not anime_mode
+                        print(f"ANIME MODE: {anime_mode}")
+                        
+                        if hum_sound:
+                            if anime_mode:
+                                hum_sound.play(loops=-1) # type: ignore
+                            else:
+                                hum_sound.stop() # type: ignore
+                                
+                        fist_start_time = 0.0
+                        time.sleep(0.5)
+                else:
+                    fist_start_time = 0.0
+
+                
+                # CLEAR IF/ELSE LOGIC FOR ANIME MODE VS NORMAL WORKFLOW
+                if anime_mode:
+                    # Anime mode is active! Completely bypass mapping/mouse/click code
+                    if len(results.hand_landmarks) >= 2:
+                        hand2 = results.hand_landmarks[
+    1
+]
+                        draw_landmarks(frame, hand2)
+                        draw_anime_vfx(frame, hand_landmarks, hand2)
+                else:
+                    # Normal control modes are active
+                    open_palm_start_time, keyboard_open = process_keyboard_gesture(
+                        hand_landmarks, 
+                        open_palm_start_time, 
+                        keyboard_open
+                    )
+                    
+                    process_mouse_control(
+                        frame, 
+                        hand_landmarks, 
+                        prev_x_queue, 
+                        prev_y_queue, 
+                        screen_width, 
+                        screen_height, 
+                        frame_margin,
+                        click_threshold,
+                        base_smoothing,
+                        click_sound
+                    )
+
+            # Display the resulting frame with annotations
+            cv2.imshow('Hand Tracking & Mouse Control', frame)
+
+            # Wait for 1 ms and check if the 'q' key was pressed to exit
+            if cv2.waitKey(1) & 0xFF == ord('q'):
+                break
+    finally:
+        if 'hum_sound' in locals() and hum_sound:
+            hum_sound.stop() # type: ignore
+        # Release the webcam, MediaPipe detector, and close all OpenCV windows
+        cap.release()
+        cv2.destroyAllWindows()
+        detector.close()
+
+if __name__ == "__main__":
+    main()
